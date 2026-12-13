@@ -4,7 +4,7 @@ import { api } from "./api";
 export type SortKey = "name" | "size" | "date" | "publisher" | "version";
 
 const defaults = {
-  lang: "auto" as "auto" | "en" | "zh" | "pt" | "es",
+  lang: "auto" as "auto" | "en" | "zh" | "pt" | "es" | "ru",
   theme: "auto" as "auto" | "light" | "dark",
   compact: false,
   /** Per table: the user's column order and the widths they dragged columns to. */
@@ -51,6 +51,11 @@ export async function loadPrefs() {
       (prefs as Record<string, unknown>)[key] = typeof def === "object" ? { ...def, ...(value as object) } : value;
     }
   }
-  watch(prefs, (p) => api.savePrefs(p).catch(console.error), { deep: true });
+  // Keep the file readable by upstream builds that have no Russian dictionary.
+  if (saved?.lang === "auto" && saved.russianInterface === true) prefs.lang = "ru";
+  watch(prefs, (p) => {
+    const savedPrefs = p.lang === "ru" ? { ...p, lang: "auto" as const, russianInterface: true } : p;
+    api.savePrefs(savedPrefs).catch(console.error);
+  }, { deep: true });
   if (prefs.quarantine !== "never") api.quarantinePurgeOld(Number(prefs.quarantine)).catch(console.error);
 }
