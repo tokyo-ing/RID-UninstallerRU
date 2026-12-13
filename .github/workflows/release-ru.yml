@@ -1,0 +1,130 @@
+name: RID Russian releases
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable upstream tag (v0.1.8 for a test build, blank for next)
+        type: string
+        required: false
+  push:
+    branches: [main]
+    paths: ['.github/ru/**', '.github/workflows/release-ru.yml']
+  schedule:
+    - cron: '37 */6 * * *'
+
+permissions:
+  contents: read
+concurrency:
+  group: rid-ru-release
+  cancel-in-progress: false
+
+jobs:
+  select:
+    if: github.repository == 'tokyo-ing/RID-UninstallerRU' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      sha: ${{ steps.pick.outputs.sha }}
+      publish: ${{ steps.pick.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.tag }}
+        run: python .github/ru/select_release.py
+
+  build:
+    needs: select
+    if: needs.select.outputs.tag != ''
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      TAG: ${{ needs.select.outputs.tag }}
+      UPSTREAM: ${{ needs.select.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Apply translation
+        run: |
+          python .github/ru/prepare.py $env:UPSTREAM $env:TAG
+          if ($LASTEXITCODE) { exit 1 }
+          git write-tree | Set-Content -Encoding ascii "$env:RUNNER_TEMP/tree.txt"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.14.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - working-directory: client
+        run: cargo test --locked -p rid-core
+      - working-directory: client
+        run: cargo build --locked --release -p rid-cli
+      - working-directory: client/crates/rid-app
+        run: pnpm install --frozen-lockfile
+      - working-directory: client/crates/rid-app
+        run: pnpm tauri build
+      - name: Package
+        run: |
+          $setup = @(Get-ChildItem client/target/release/bundle/nsis/*-setup.exe)
+          if ($setup.Count -ne 1) { throw 'Expected one installer' }
+          New-Item -ItemType Directory dist,portable
+          Copy-Item $setup[0].FullName "dist/RID-Uninstaller-RU-$env:TAG-setup.exe"
+          Copy-Item client/target/release/rid-app.exe 'portable/Rid Uninstaller.exe'
+          Copy-Item client/target/release/rid.exe portable/
+          Copy-Item LICENSE portable/
+          New-Item -ItemType File portable/portable
+          Compress-Archive portable/* "dist/RID-Uninstaller-RU-$env:TAG-portable.zip"
+          Copy-Item "$env:RUNNER_TEMP/tree.txt" dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RID-RU
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: [select, build]
+    if: needs.select.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.select.outputs.tag }}
+      UPSTREAM: ${{ needs.select.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: RID-RU
+          path: dist
+      - name: Verify source and create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python .github/ru/prepare.py "$UPSTREAM" "$TAG"
+          tree=$(git write-tree)
+          test "$tree" = "$(tr -d '\r\n' < dist/tree.txt)"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          release="$TAG-ru"
+          if git rev-parse --verify --quiet "refs/tags/$release"; then
+            test "$(git rev-parse "$release^{tree}")" = "$tree"
+          else
+            commit=$(git commit-tree "$tree" -p HEAD -m "RID RU $TAG from $UPSTREAM")
+            git push origin "$commit:refs/tags/$release"
+          fi
+          cd dist
+          files=("RID-Uninstaller-RU-$TAG-setup.exe" "RID-Uninstaller-RU-$TAG-portable.zip")
+          sha256sum -- "${files[@]}" > SHA256SUMS.txt
+          gh release create "$release" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "RID Uninstaller RU $TAG" \
+            --notes "Неофициальная сборка Windows x64 без цифровой подписи. [Оригинал](https://github.com/Buggo404/RID-Uninstaller/releases/tag/$TAG) ($UPSTREAM). Новые и изменённые строки могут отображаться на английском. Встроенное обновление ведёт к оригиналу. Для сохранения перевода скачивайте сборки этого форка." \
+            "${files[@]}" SHA256SUMS.txt
